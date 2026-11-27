@@ -19,7 +19,9 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 ) {
 	var DEFAULT_ROW_LIMIT = 50;
 	var MAX_LIMITED_ROWS = 5000;
+	var MAX_ALL_ROWS = 50000;
 	var PAGE_SIZE = 1000;
+	var DEFAULT_ALLOWED_ROLE_IDS = ['3']; // Administrator. Override with custscript_suiteql_runner_allowed_roles.
 
 	function onRequest(context) {
 		if (context.request.method === 'POST') {
@@ -27,6 +29,7 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 			return;
 		}
 
+		assertAuthorizedUser();
 		handleGet(context);
 	}
 
@@ -50,6 +53,7 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 			}),
 			defaultRowLimit: DEFAULT_ROW_LIMIT,
 			maxLimitedRows: MAX_LIMITED_ROWS,
+			maxAllRows: MAX_ALL_ROWS,
 			pageSize: PAGE_SIZE
 		});
 
@@ -60,10 +64,11 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 		var responsePayload;
 
 		try {
+			assertAuthorizedUser();
 			var requestPayload = JSON.parse(context.request.body || '{}');
 
 			if (requestPayload.action !== 'run') {
-				throw new Error('Unsupported action.');
+				throw userError('Unsupported action.');
 			}
 
 			responsePayload = runSuiteQL(requestPayload);
@@ -75,7 +80,7 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 
 			responsePayload = {
 				ok: false,
-				error: error.name ? error.name + ': ' + error.message : String(error)
+				error: error.isUserFacing ? error.message : 'Query could not be completed. Check the Suitelet execution log for details.'
 			};
 		}
 
@@ -88,12 +93,14 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 
 	function runSuiteQL(requestPayload) {
 		var rawSql = String(requestPayload.sql || '');
-		var sql = normalizeSql(rawSql);
+		var sql = prepareSql(rawSql);
 		var limitMode = requestPayload.limitMode === 'all' ? 'all' : 'limited';
 		var rowLimit = parseInt(requestPayload.rowLimit, 10);
 		var startedAt = new Date().getTime();
 		var executedSql;
 		var records;
+		var columns;
+		var truncated = false;
 
 		validateSql(sql);
 
@@ -103,22 +110,29 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 			}
 			rowLimit = Math.min(rowLimit, MAX_LIMITED_ROWS);
 			executedSql = wrapLimitedSql(sql, rowLimit);
-			records = query.runSuiteQL({
+			var limitedResult = query.runSuiteQL({
 				query: executedSql,
 				params: []
-			}).asMappedResults();
+			});
+			records = limitedResult.asMappedResults();
+			columns = limitedResult.columns;
 		} else {
 			executedSql = sql;
-			records = runAllRows(sql);
+			var allResult = runAllRows(sql);
+			records = allResult.records;
+			columns = allResult.columns;
+			truncated = allResult.truncated;
 		}
 
 		return {
 			ok: true,
 			records: records,
-			columns: getColumns(records),
+			columns: getColumns(records, columns),
 			rowCount: records.length,
 			limited: limitMode === 'limited',
 			rowLimit: limitMode === 'limited' ? rowLimit : null,
+			truncated: truncated,
+			maxAllRows: limitMode === 'all' ? MAX_ALL_ROWS : null,
 			elapsedMs: new Date().getTime() - startedAt,
 			executedSql: executedSql
 		};
@@ -126,83 +140,72 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 
 	function runAllRows(sql) {
 		var records = [];
-		var rowBegin = 1;
-		var rowEnd = PAGE_SIZE;
-		var moreRows = true;
+		var pagedData = query.runSuiteQLPaged({ query: sql, pageSize: PAGE_SIZE });
+		var columns = [];
+		var truncated = false;
 
-		while (moreRows) {
-			var pagedSql = 'SELECT * FROM ( SELECT ROWNUM AS suiteql_runner_rownum, inner_query.* FROM (' + sql + ') inner_query ) WHERE suiteql_runner_rownum BETWEEN ' + rowBegin + ' AND ' + rowEnd;
-			var pageRecords = query.runSuiteQL({
-				query: pagedSql,
-				params: []
-			}).asMappedResults();
-
-			pageRecords.forEach(function(row) {
-				delete row.suiteql_runner_rownum;
-				delete row.SUITEQL_RUNNER_ROWNUM;
-				records.push(row);
-			});
-
-			if (pageRecords.length < PAGE_SIZE) {
-				moreRows = false;
+		for (var i = 0; i < pagedData.pageRanges.length; i++) {
+			if (records.length >= MAX_ALL_ROWS) {
+				truncated = true;
+				break;
 			}
 
-			rowBegin += PAGE_SIZE;
-			rowEnd += PAGE_SIZE;
+			var page = pagedData.fetch({ index: pagedData.pageRanges[i].index });
+			var pageRecords = page.data.asMappedResults();
+			if (!columns.length) { columns = page.data.columns || []; }
+			var remaining = MAX_ALL_ROWS - records.length;
+			if (pageRecords.length > remaining) {
+				records = records.concat(pageRecords.slice(0, remaining));
+				truncated = true;
+				break;
+			}
+			records = records.concat(pageRecords);
 		}
 
-		return records;
+		return { records: records, columns: columns, truncated: truncated };
 	}
 
-	function normalizeSql(sql) {
-		return sql
+	function prepareSql(sql) {
+		var prepared = String(sql || '')
+			.replace(/^\uFEFF/, '')
 			.replace(/\u00a0/g, ' ')
-			.replace(/^\s+|\s+$/g, '')
-			.replace(/;\s*$/g, '');
+			.replace(/^\s+|\s+$/g, '');
+		var semicolons = findStatementSemicolons(prepared);
+
+		if (semicolons.length > 1 || (semicolons.length && !onlyWhitespaceOrComments(prepared.substring(semicolons[0] + 1)))) {
+			throw userError('Enter one SELECT or WITH statement only. A semicolon is allowed only at the end.');
+		}
+		if (semicolons.length) {
+			prepared = prepared.substring(0, semicolons[0]) + prepared.substring(semicolons[0] + 1);
+		}
+		return prepared.replace(/^\s+|\s+$/g, '');
 	}
 
 	function validateSql(sql) {
 		if (!sql) {
-			throw new Error('Enter a SuiteQL statement, or select one in the editor.');
+			throw userError('Enter a SuiteQL statement, or select one in the editor.');
 		}
 
 		if (!/^(select|with)\b/i.test(firstExecutableSql(sql))) {
-			throw new Error('Only SELECT and WITH queries are allowed.');
+			throw userError('Only SELECT and WITH queries are allowed.');
 		}
 	}
 
 	function firstExecutableSql(sql) {
-		var remaining = sql;
-		var endOfComment;
-
-		while (remaining) {
-			remaining = remaining.replace(/^\s+/, '');
-
-			if (remaining.substring(0, 2) === '--') {
-				endOfComment = remaining.indexOf('\n');
-				remaining = endOfComment === -1 ? '' : remaining.substring(endOfComment + 1);
-				continue;
-			}
-
-			if (remaining.substring(0, 2) === '/*') {
-				endOfComment = remaining.indexOf('*/');
-				remaining = endOfComment === -1 ? '' : remaining.substring(endOfComment + 2);
-				continue;
-			}
-
-			break;
-		}
-
-		return remaining;
+		return sql.substring(skipWhitespaceAndComments(sql, 0));
 	}
 
 	function wrapLimitedSql(sql, rowLimit) {
-		return 'SELECT * FROM (' + sql + ') WHERE ROWNUM <= ' + rowLimit;
+		return 'SELECT * FROM (\n' + sql + '\n) WHERE ROWNUM <= ' + rowLimit;
 	}
 
-	function getColumns(records) {
+	function getColumns(records, resultColumns) {
 		var seen = {};
 		var columns = [];
+		(resultColumns || []).forEach(function(column) {
+			var name = column.alias || column.fieldId || column.label || column.name;
+			if (name && !seen[name]) { seen[name] = true; columns.push(name); }
+		});
 
 		records.forEach(function(record) {
 			Object.keys(record).forEach(function(column) {
@@ -214,6 +217,88 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 		});
 
 		return columns;
+	}
+
+	function userError(message) {
+		var error = new Error(message);
+		error.isUserFacing = true;
+		return error;
+	}
+
+	function assertAuthorizedUser() {
+		var configuredRoles = runtime.getCurrentScript().getParameter({ name: 'custscript_suiteql_runner_allowed_roles' });
+		var allowedRoles = configuredRoles ? String(configuredRoles).split(',') : DEFAULT_ALLOWED_ROLE_IDS;
+		var currentRole = String(runtime.getCurrentUser().role);
+		var isAllowed = allowedRoles.some(function(role) { return String(role).replace(/^\s+|\s+$/g, '') === currentRole; });
+
+		if (!isAllowed) {
+			throw userError('You are not authorized to use this SuiteQL Runner.');
+		}
+	}
+
+	function skipWhitespaceAndComments(sql, start) {
+		var index = start || 0;
+
+		while (index < sql.length) {
+			while (index < sql.length && /\s/.test(sql.charAt(index))) { index++; }
+			if (sql.substring(index, index + 2) === '--') {
+				index += 2;
+				while (index < sql.length && sql.charAt(index) !== '\n' && sql.charAt(index) !== '\r') { index++; }
+				continue;
+			}
+			if (sql.substring(index, index + 2) === '/*') {
+				var end = sql.indexOf('*/', index + 2);
+				if (end === -1) { throw userError('Unterminated block comment.'); }
+				index = end + 2;
+				continue;
+			}
+			break;
+		}
+
+		return index;
+	}
+
+	function onlyWhitespaceOrComments(sql) {
+		return skipWhitespaceAndComments(sql, 0) === sql.length;
+	}
+
+	function findStatementSemicolons(sql) {
+		var semicolons = [];
+		var inSingleQuote = false;
+		var inDoubleQuote = false;
+
+		for (var index = 0; index < sql.length; index++) {
+			var character = sql.charAt(index);
+			var next = sql.charAt(index + 1);
+
+			if (inSingleQuote) {
+				if (character === "'" && next === "'") { index++; }
+				else if (character === "'") { inSingleQuote = false; }
+				continue;
+			}
+			if (inDoubleQuote) {
+				if (character === '"' && next === '"') { index++; }
+				else if (character === '"') { inDoubleQuote = false; }
+				continue;
+			}
+			if (character === "'") { inSingleQuote = true; continue; }
+			if (character === '"') { inDoubleQuote = true; continue; }
+			if (character === '-' && next === '-') {
+				index += 2;
+				while (index < sql.length && sql.charAt(index) !== '\n' && sql.charAt(index) !== '\r') { index++; }
+				continue;
+			}
+			if (character === '/' && next === '*') {
+				var commentEnd = sql.indexOf('*/', index + 2);
+				if (commentEnd === -1) { throw userError('Unterminated block comment.'); }
+				index = commentEnd + 1;
+				continue;
+			}
+			if (character === ';') { semicolons.push(index); }
+		}
+
+		if (inSingleQuote || inDoubleQuote) { throw userError('Unterminated quoted string or identifier.'); }
+		return semicolons;
 	}
 
 	function pageHtml(config) {
@@ -287,7 +372,7 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 			'						<label for="sqrLimitMode">Rows</label>',
 			'						<select id="sqrLimitMode">',
 			'							<option value="limited">Limit rows</option>',
-			'							<option value="all">Return all rows</option>',
+			'							<option value="all">Return up to ' + config.maxAllRows + ' rows</option>',
 			'						</select>',
 			'					</div>',
 			'					<div class="sqr-field">',
@@ -788,6 +873,7 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 			'	function csvValue(value) {',
 			'		if (value === null || value === undefined) { return ""; }',
 			'		var text = String(value);',
+			'		if (/^[=+\\-@]/.test(text)) { text = "\\x27" + text; }',
 			'		if (/[",\\r\\n]/.test(text)) {',
 			'			return "\\"" + text.replace(/"/g, "\\"\\"") + "\\"";',
 			'		}',
@@ -891,7 +977,7 @@ define(['N/log', 'N/query', 'N/runtime', 'N/ui/serverWidget', 'N/url'], function
 			'			clearResultsButton.disabled = false;',
 			'			downloadCsvButton.disabled = false;',
 			'			downloadJsonButton.disabled = false;',
-			'			status.textContent = result.rowCount + " rows in " + result.elapsedMs + " ms" + (result.limited ? " (limited to " + result.rowLimit + ")" : "");',
+			'			status.textContent = result.rowCount + " rows in " + result.elapsedMs + " ms" + (result.limited ? " (limited to " + result.rowLimit + ")" : result.truncated ? " (stopped at " + result.maxAllRows + " rows)" : "");',
 			'			render();',
 			'		}).catch(function(error) {',
 			'			lastResult = null;',
